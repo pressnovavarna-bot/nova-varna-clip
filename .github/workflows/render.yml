@@ -54,7 +54,7 @@ concurrency:
 
 jobs:
   render:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
 
     steps:
@@ -67,12 +67,12 @@ jobs:
           INPUTS: ${{ toJSON(github.event.inputs) }}
         run: |
           python3 - <<'PY' >> "$GITHUB_ENV"
-          import json, os, re, datetime
+          import json, os, re, hashlib
           src = json.loads(os.environ.get("PAYLOAD") or "null") or \
                 json.loads(os.environ.get("INPUTS") or "null") or {}
           run_id = str(src.get("run_id") or "").strip()
           if not run_id:
-              run_id = datetime.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+              run_id = "run-" + os.environ["GITHUB_RUN_ID"]
           run_id = re.sub(r"[^0-9A-Za-z._-]", "-", run_id)[:60]
           print(f"NV_RUN_ID={run_id}")
           items = src.get("items")
@@ -103,47 +103,59 @@ jobs:
           }
           for key, env_name in brand.items():
               if key in src and src[key] is not None:
-                  value = str(src[key]).replace("\n", " ").strip()
+                  value = " ".join(str(src[key]).splitlines()).strip()
                   print(f"{env_name}={value}")
+          normalized = {k: " ".join(str(src[k]).splitlines()).strip() for k in brand if k in src and src[k] is not None}
+          raw = json.dumps([data, normalized], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+          with open("input.sha256", "w", encoding="ascii") as proof:
+              proof.write(hashlib.sha256(raw).hexdigest() + "\n")
           with open("input.json", "w", encoding="utf-8") as f:
               json.dump(data, f, ensure_ascii=False)
           PY
-          echo "--- input.json:"
-          cat input.json
 
-      # Готов ffmpeg вместо apt — секунди вместо минути.
-      # Файлът се пази между пусковете, така че обикновено дори не се сваля.
-      - name: Запазен ffmpeg
-        id: ffcache
-        uses: actions/cache@v4
-        with:
-          path: ~/ffbin
-          key: ffmpeg-static-v1
-
-      - name: Свали ffmpeg, ако го няма запазен
-        if: steps.ffcache.outputs.cache-hit != 'true'
+      - name: Проверка за предишно издание
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -e
-          mkdir -p ~/ffbin
-          cd /tmp
-          curl -fsSL --retry 3 --retry-delay 2 -o ff.tar.xz \
-            https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
-          tar -xf ff.tar.xz
-          cp ffmpeg-master-latest-linux64-gpl/bin/ffmpeg  ~/ffbin/
-          cp ffmpeg-master-latest-linux64-gpl/bin/ffprobe ~/ffbin/
+          set -euo pipefail
+          tag="clip-${NV_RUN_ID}"
+          code=$(curl -sS -o "$RUNNER_TEMP/nv-release.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+          case "$code" in
+            404) echo 'reuse=false' >> "$GITHUB_OUTPUT" ;;
+            200)
+              python3 -c 'import json,sys; assert not json.load(open(sys.argv[1]))["draft"], "Непълно предишно издание"' "$RUNNER_TEMP/nv-release.json"
+              mkdir "$RUNNER_TEMP/prior-clip"
+              gh release download "$tag" --dir "$RUNNER_TEMP/prior-clip" -p input.sha256 -p clip.sha256 -p clip.mp4
+              cmp input.sha256 "$RUNNER_TEMP/prior-clip/input.sha256"
+              cd "$RUNNER_TEMP/prior-clip"
+              [[ $(cat clip.sha256) =~ ^[[:xdigit:]]{64}$ ]]
+              test "$(sha256sum clip.mp4 | cut -d' ' -f1)" = "$(cat clip.sha256)"
+              echo 'reuse=true' >> "$GITHUB_OUTPUT"
+              ;;
+            *) echo "GitHub HTTP $code" >&2; exit 1 ;;
+          esac
 
-      - name: Включи ffmpeg
+      - name: FFmpeg 8.1.2
         run: |
-          chmod +x ~/ffbin/ffmpeg ~/ffbin/ffprobe
-          echo "$HOME/ffbin" >> "$GITHUB_PATH"
-          ~/ffbin/ffmpeg -version | head -1
-          ~/ffbin/ffprobe -version | head -1
-          ~/ffbin/ffmpeg -hide_banner -filters | grep -q " subtitles " \
-            && echo "субтитрите се поддържат" || echo "ВНИМАНИЕ: няма филтър subtitles"
+          set -euo pipefail
+          img='mwader/static-ffmpeg@sha256:3bfa407c614a29a4535f1e3220fd9f6bc9cd7c25483036962e3c8ff711b56e01'
+          docker pull --platform=linux/amd64 "$img"
+          stage=$(docker create --platform=linux/amd64 "$img")
+          trap 'docker rm "$stage" >/dev/null' EXIT
+          mkdir -p "$RUNNER_TEMP/ffbin"
+          docker cp "$stage:/ffmpeg" "$RUNNER_TEMP/ffbin/ffmpeg"
+          docker cp "$stage:/ffprobe" "$RUNNER_TEMP/ffbin/ffprobe"
+          chmod 755 "$RUNNER_TEMP/ffbin/"*
+          "$RUNNER_TEMP/ffbin/ffmpeg" -hide_banner -filters > "$RUNNER_TEMP/ff-filters"
+          grep -q ' subtitles ' "$RUNNER_TEMP/ff-filters"
+          echo "$RUNNER_TEMP/ffbin" >> "$GITHUB_PATH"
 
       # Шрифтът Roboto е по желание. Ако Ubuntu се бави, спираме след 3 минути
       # и render.py минава на DejaVu — клипът пак излиза.
       - name: Шрифт Roboto
+        if: steps.previous.outputs.reuse == 'false'
         continue-on-error: true
         timeout-minutes: 3
         run: |
@@ -153,31 +165,48 @@ jobs:
           fc-list | grep -ci roboto || true
 
       - name: Python пакети
-        run: pip install --quiet --disable-pip-version-check "edge-tts>=7.0" "pillow>=10"
+        if: steps.previous.outputs.reuse == 'false'
+        run: pip install --quiet --disable-pip-version-check "edge-tts==7.2.3" "pillow==12.0.0"
 
       - name: Рендер
+        if: steps.previous.outputs.reuse == 'false'
         run: python3 render.py --json input.json
 
+      - name: Проверка на видео и звук
+        env:
+          REUSE: ${{ steps.previous.outputs.reuse }}
+        run: |
+          set -euo pipefail
+          file=out/clip.mp4
+          if [[ $REUSE == true ]]; then file="$RUNNER_TEMP/prior-clip/clip.mp4"; fi
+          ffprobe -v error -show_entries stream=codec_type:format=duration -of json "$file" | \
+            python3 -c 'import json,sys; d=json.load(sys.stdin); assert float(d["format"]["duration"])>0 and {"video","audio"}<={s["codec_type"] for s in d["streams"]}'
+          ffmpeg -v error -xerror -nostdin -i "$file" -map 0:v:0 -map 0:a:0 -f null -
+          sha256sum "$file" | cut -d' ' -f1 > clip.sha256
+
       - name: Издание с готовото видео
+        if: steps.previous.outputs.reuse == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="clip-${NV_RUN_ID}"
-          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
-          gh release create "$TAG" out/clip.mp4 \
-            --title "$TAG" \
-            --notes "$(cat out/clip.json)"
-          echo "Готово: $(gh release view "$TAG" --json assets --jq '.assets[0].url')"
+          set -euo pipefail
+          tag="clip-${NV_RUN_ID}"
+          gh release create "$tag" out/clip.mp4 input.sha256 clip.sha256 --title "$tag" --notes-file out/clip.json
 
       - name: Разчисти старите издания
+        if: steps.previous.outputs.reuse == 'false'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release list --limit 200 --json tagName,createdAt \
-            --jq '.[] | select(.createdAt < "'"$(date -u -d '14 days ago' +%Y-%m-%dT%H:%M:%SZ)"'") | .tagName' \
-          | while read -r t; do
-              [ -n "$t" ] && gh release delete "$t" --yes --cleanup-tag || true
+          set -euo pipefail
+          tag="clip-${NV_RUN_ID}"
+          cutoff=$(date -u -d '14 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          gh release list --limit 200 --json tagName,createdAt,isDraft,isPrerelease | \
+            python3 -c 'import json,re,sys; rows=sorted((r for r in json.load(sys.stdin) if not r["isDraft"] and not r["isPrerelease"] and re.fullmatch(r"clip-[a-zA-Z0-9._-]+", r["tagName"])),key=lambda r:r["createdAt"],reverse=True); print("\n".join(r["tagName"] for r in rows[2:] if r["createdAt"]<sys.argv[1] and r["tagName"]!=sys.argv[2]))' "$cutoff" "$tag" | \
+            while IFS= read -r old; do
+              [[ -n "$old" ]] || continue
+              gh release delete "$old" --yes --cleanup-tag
             done
 
       - name: Запази клипа и при проблем
@@ -188,5 +217,7 @@ jobs:
           path: |
             out/
             work/subs.ass
+            input.sha256
+            clip.sha256
           retention-days: 7
           if-no-files-found: ignore
