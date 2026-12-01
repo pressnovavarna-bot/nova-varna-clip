@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: "Име на изданието (release tag ще е clip-<run_id>)"
+        description: "Име на изданието. Празно поле избира постоянен идентификатор от съдържанието."
         required: false
-        default: "manual"
+        default: ""
       title1:
         description: "Заглавие 1"
         required: true
@@ -71,10 +71,6 @@ jobs:
           src = json.loads(os.environ.get("PAYLOAD") or "null") or \
                 json.loads(os.environ.get("INPUTS") or "null") or {}
           run_id = str(src.get("run_id") or "").strip()
-          if not run_id:
-              run_id = "run-" + os.environ["GITHUB_RUN_ID"]
-          run_id = re.sub(r"[^0-9A-Za-z._-]", "-", run_id)[:60]
-          print(f"NV_RUN_ID={run_id}")
           items = src.get("items")
           if isinstance(items, list) and items:
               rows = [it for it in items if isinstance(it, dict)]
@@ -107,8 +103,13 @@ jobs:
                   print(f"{env_name}={value}")
           normalized = {k: " ".join(str(src[k]).splitlines()).strip() for k in brand if k in src and src[k] is not None}
           raw = json.dumps([data, normalized], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+          digest = hashlib.sha256(raw).hexdigest()
+          if not run_id:
+              run_id = "auto-" + digest[:24]
+          run_id = re.sub(r"[^0-9A-Za-z._-]", "-", run_id)[:60]
+          print(f"NV_RUN_ID={run_id}")
           with open("input.sha256", "w", encoding="ascii") as proof:
-              proof.write(hashlib.sha256(raw).hexdigest() + "\n")
+              proof.write(digest + "\n")
           with open("input.json", "w", encoding="utf-8") as f:
               json.dump(data, f, ensure_ascii=False)
           PY
